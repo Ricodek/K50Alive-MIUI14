@@ -1,7 +1,9 @@
 import os,pathlib,subprocess,zipfile,shutil,secrets,sys
 P=pathlib.Path
 os.chdir(P(__file__).resolve().parent)
-sdk=P(os.getenv('ANDROID_HOME') or 'D:/Android_SDK')
+sdk_env=os.getenv('ANDROID_HOME') or os.getenv('ANDROID_SDK_ROOT')
+if not sdk_env: raise SystemExit('请先设置 ANDROID_HOME 环境变量指向 Android SDK 目录')
+sdk=P(sdk_env)
 bt=sdk/'build-tools/36.1.0'
 jar=sdk/'platforms/android-34/android.jar'
 def run(*a):subprocess.run(list(map(str,a)),check=True)
