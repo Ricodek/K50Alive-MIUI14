@@ -1,0 +1,9 @@
+keys/
+*.p12
+pass
+build/
+*.class
+*.dex
+*.apk
+__pycache__/
+.DS_Store
