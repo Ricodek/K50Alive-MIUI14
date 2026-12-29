@@ -1,72 +1,95 @@
-# K50Alive（启航）技术路线与踩坑复盘
+# K50Alive 技术说明
 
-> 目标机型：Redmi K50 Ultra（`22081212C` / `diting`）· `MIUI V14.0.5.0.TLFCNXM` · Android 13（API 33）· `1220×2712 @ 120Hz`  
-> 当前版本：`v3.3`（`versionCode=33`）· 系统级单 `Surface` 一体化方案
+这份文档记录实现方式和实机踩过的坑，供想改代码或移植到其他机型的人参考。普通安装使用看 [README](../README.md) 就够了。
 
-## 一、技术路线演进
+| 项目 | 内容 |
+|---|---|
+| 目标机型 | Redmi K50 Ultra（22081212C / diting），1220×2712 @ 120Hz |
+| 系统 | MIUI V14.0.5.0.TLFCNXM / Android 13（API 33） |
+| 当前版本 | v3.3（versionCode 33） |
+| 核心思路 | 息屏、锁屏、桌面共用同一个壁纸画面（单 Surface），动画全程不重建、不切换 |
 
-| 阶段 | 核心方案 | 结果 / 淘汰原因 |
-| --- | --- | --- |
-| `v0.8` | 猜曲线 + `aod`/`systemui` 双临时贴片 | 时钟快于壁纸、糊感偏重、跨进程切换割裂 |
-| `v1.0` | 二阶欠阻尼弹簧 + `TileMode.MIRROR` | 唤醒过快且弹簧瞎晃、边缘镜像重影，已弃用 |
-| `v2.0` | 官方贝塞尔曲线 + 双进程贴片 | 手感与透镜获认可，但未共享 `Surface`，本质割裂 |
-| `v3.0 ~ v3.3` | **单 `Surface` `WallpaperService` + 3 作用域（`android` / `systemui` / `aod`）+ 统一时钟方案 A** | 息屏/锁屏/桌面同一 `HardwareCanvas` Surface 无重建，换图自动三端同步 |
+## 方案演进
 
-## 二、四层架构与跨进程协同
+| 阶段 | 方案 | 结果 |
+|---|---|---|
+| v0.8 | 猜测动画曲线 + 息屏/锁屏两个临时贴片 | 时钟和壁纸速度对不上，切换割裂 |
+| v1.0 | 弹簧动画 + 边缘镜像 | 唤醒时晃动、边缘有重影，弃用 |
+| v2.0 | 官方贝塞尔曲线 + 双进程贴片 | 手感和透镜效果对了，但两个画面本质还是拼的 |
+| v3.0–v3.3 | **单画面壁纸服务 + 三个 LSPosed 作用域 + 统一时钟** | 三态同一画面，换图自动同步，当前方案 |
 
-- **壁纸渲染层**（`QihangWallpaperService` + `OrbRenderer` + `Motion` + `Config`）：单 `Surface` 托管 `AOD` / `LOCK` / `HOME` 三态；DirectBoot 存储；`Choreographer` 120Hz + `STATE_DOZE` `24ms` 安全定时器；`onComputeColors()` 返回中性蓝防莫奈色偏。
-- **`android`（`system_server`）**：`AMBIENT_WALLPAPER` 授权、`PowerGroup.setWakefulnessLocked` 零延迟电源前馈、`DisplayPowerState` 灭屏 `1.5s` 重定向 `STATE_OFF→STATE_DOZE` 并跳过 `ColorFade`、防 `com.miui.miwallpaper` 静默重置、MIUI Greezer 防冻结、`WallpaperWindowToken` 合成层压制 `MiuiKeyguardPictorialWallpaper`。
-- **`com.miui.aod`**：打通超级壁纸透明通道（`DozeHost.isWallpaperSupportsAmbientMode` / `Utils.isUsingSuperWallpaperStyle` / 拦截 `disableShowWallpaper` 与 `startMaskAnimation`），可逆隐藏 `mClockContent` / `mMaskForSuperWallpaper` / `mBlackBg` 与父链黑底。
-- **`com.android.systemui`**：`MiuiWallpaperClient` / `MiuiKeyguardWallPaperManager` 隐藏锁屏画报、`ScrimController` 在 `AOD`/`PULSING`/`KEYGUARD` 全程透明、`WakefulnessLifecycle` 双冗余触发、`BiometricUnlockController` 只读监听直达桌面、`KeyguardClockContainer` 可逆隐藏（`INVISIBLE` + `alpha=0`）。
+## 架构：四部分分工
 
-## 三、关键数学与着色器参数
+| 部分 | 负责什么 |
+|---|---|
+| 壁纸渲染（`QihangWallpaperService`、`OrbRenderer`、`Motion`、`Config`） | 同一个画面托管息屏/锁屏/桌面三态；120Hz 绘制；重启未解锁时也能显示；返回中性蓝色调，避免系统莫奈取色把图标染偏色 |
+| `android`（系统服务进程） | 给壁纸息屏显示授权；电源状态零延迟通知；灭屏时跳过黑屏过渡；防止 MIUI 静默重置壁纸；防止系统冻结壁纸进程；压制锁屏画报盖在壁纸上面 |
+| `com.miui.aod`（息屏） | 打通超级壁纸的透明通道；隐藏息屏自带的时钟、遮罩和黑底 |
+| `com.android.systemui`（系统界面） | 隐藏锁屏画报；锁屏全程保持透明遮罩不闪黑；监听休眠/唤醒和指纹直达桌面；隐藏原生锁屏时钟，统一用壁纸自己的时钟 |
 
-- **`AOD → LOCK` (`tr0`)**：`scale/y` `950ms` `EXPAND(0.13, 0.04, 0, 1)`、`distortion` `800ms` `DISTORT(0, 0.5, 0, 1)`、`blur` `183ms` `EASE`、`decorAlpha` `33ms`、`speed` `0ms` 立即停转、`photoAngle` `24ms` 最短角归位。
-- **`LOCK/HOME → AOD` (`tr1/tr3`)**：`scale/y` `650ms` `COLLAPSE(0.37, 0.04, 0.04, 1)`、`distortion` `650ms`、`blur` `650ms` `BLUR_IN(0.17, 0, 0.83, 1)`、`speed` `650ms` 渐起至 `40°/s`。
-- **`AOD → HOME` (`tr2`)**：`scale/y` `1000ms` `CRASH_IN(0, 0, 0, 1)`、`distortion` `900ms`、`blur` `183ms`。
-- **`LOCK ↔ HOME` (`tr4/tr5`)**：时钟与上浮 `220ms` 利落淡出。
-- **统一时钟**：`clockT = sat((1.24 - scale) / (1.24 - 0.22))`；真实 AOD `1.6s → 3.6s` C¹ 平滑停转后停帧释放 WakeLock。
-- **AGSL 光学透镜**：`alpha = distortion / max(scale, 0.0001)`，`distorted = r * (1 - alpha * dot(r, r))`，`uZoom = 1 / (min(scale, 0.5) * 4)`，偏心枢轴 `(0, size.y * 200 / 2712)`，双级柔焦 `veil(305, 3×3)` + `mist(152, 2×4)`（全程 `TileMode.CLAMP`），AOD 饱和度 `+50%` + 纯程序化对角珠光。
+## 动画参数
 
-## 四、MIUI 14.0.5.0 实机 Dexdump 与 HyperOS 4 差异
+曲线和时长对齐 OpenAlive / HyperAlive 的官方参数，不用弹簧（无过冲、无唤醒摇晃）。
 
-HyperOS 4 存在但 **MIUI 14 不存在** 的类/方法（切勿直接照抄）：
+| 过渡 | 时长 | 说明 |
+|---|---|---|
+| 息屏 → 锁屏 | 展开 950ms，透镜扭曲 800ms，模糊消退 183ms | 转动立即停止，照片角度 24ms 内归位 |
+| 锁屏/桌面 → 息屏 | 收缩 650ms | 转动渐起至 40°/s |
+| 息屏 → 桌面（指纹直达） | 展开 1000ms，扭曲 900ms | |
+| 锁屏 ↔ 桌面 | 220ms | 时钟淡出 |
+| 息屏静止 | 1.6s 后用 2s 平滑停转 | 停转后停止绘制省电 |
+
+时钟和画面严格 1:1 绑定：`clockT = sat((1.24 - scale) / (1.24 - 0.22))`。
+
+透镜效果用 AGSL 着色器实现：径向扭曲 + 缩放 + 偏心枢轴 + 双级柔焦；息屏时饱和度提升 50%，叠加程序化对角珠光渐变。具体公式见 `src/OrbRenderer.java`。
+
+## 注意：MIUI 14 没有这些类
+
+参考 HyperOS 4 的代码时要小心，下面这些在 MIUI 14 上不存在，照抄会直接失效：
+
 - `KeyguardPanelViewController.doWallpaperBlackAnim`
 - `DisplayStateShaderController`
-- `DozeServiceHostInjector`（MIUI 14 直接在 `DozeServiceHost`）
-- `com.miui.keyguard.biometrics.fod.*`（MIUI 14 为 `com.android.keyguard.fod.MiuiGxzwIconView`）
-- `WallPaperUtils.isWallpaperSupportsAmbientMode`（MIUI 14 在 `DozeHost`）
+- `DozeServiceHostInjector`（MIUI 14 直接在 `DozeServiceHost` 里）
+- `com.miui.keyguard.biometrics.fod.*`（MIUI 14 是 `com.android.keyguard.fod.MiuiGxzwIconView`）
+- `WallPaperUtils.isWallpaperSupportsAmbientMode`（MIUI 14 在 `DozeHost` 里）
 - `AODView.setClockViewVisible` / `initMaskView` / `onReuseAodView`
-- `android.app.wallpaper.WallpaperDescription`（Android 13 无此类）
+- `android.app.wallpaper.WallpaperDescription`（Android 13 没有这个类）
 
-## 五、12 个实机踩坑与排雷
+## 实机踩坑记录
 
-1. **`MiuiKeyguardPictorialWallpaper` 盖顶**：仅设 `mAttrs.alpha=0` 无效；必须在 `system_server` Hook `WallpaperWindowToken` 压制可见性 + `systemui` Hook `MiuiWallpaperClient`。
-2. **息屏→锁屏末段 ±15px 位移**：OLED `drift` 偏移乘以 `motion.clockT`，在到达 `scale=1.239` 直通分支前平滑归零。
-3. **Android 13 莫奈取色把 Hiddify / LSPosed / Gboard 染成棕色**：重写 `onComputeColors()` 返回中性蓝并 `notifyColorsChanged()`；旧值用 `settings delete secure theme_customization_overlay_packages` 清除。
-4. **亮屏亮度不同步**：`AOD`/`PULSING`/`KEYGUARD` 全程保持 `ScrimController` 透明 + `DisplayListener` 等 `Display.STATE_ON` 后延迟 `25ms` 起跑展开（最长兜底 `110ms`）。
-5. **亮屏闪一帧原生时钟**：`KeyguardClockContainer` 同时设 `alpha=0` 和 `View.INVISIBLE`（停用自动恢复）。
-6. **熄屏先闪黑屏**：`DisplayPowerState.setScreenState` 在灭屏 `1.5s` 内将 `STATE_OFF(1)` 重定向为 `STATE_DOZE(3)`，`prepareColorFade` 返回 `false`。
-7. **Greezer 冻结壁纸进程**：Hook `AurogonImmobulusMode` / `GreezeManagerService` / `FreezeUtils` + `cgroup.freeze` 主动写 `0`。
-8. **重启未解锁黑屏**：`directBootAware="true"` + `createDeviceProtectedStorageContext()`。
-9. **弹簧晃动 & 边缘重影**：弃用弹簧、用官方贝塞尔 + `0ms` 停转 + `TileMode.CLAMP`。
-10. **换图三端不同步**：激活态下 `Main.saveDraft()` 自动原子写 `current.png` 并发送 `ACTION_RELOAD`。
-11. **重生成签名密钥无法覆盖安装**：务必保留原 `keys/local.p12`（**切勿提交至 Git**）。
-12. **Shell 调试坑**：Android `toybox grep` 需用 `-E`；PowerShell 传 `adb shell` 含 `$(...)` 时必须用单引号。
+1. **锁屏画报盖在壁纸上面**：只设透明度无效。必须在系统服务进程压制画报窗口的可见性，同时在系统界面进程隐藏画报。
+2. **展开末段跳动 ±15px**：OLED 防烧屏偏移要乘以时钟进度权重，在展开完成前平滑归零。
+3. **莫奈取色把部分应用图标染成棕色**：壁纸返回中性蓝色调并通知系统刷新；已被染偏的旧值用 `settings delete secure theme_customization_overlay_packages` 清除。
+4. **亮屏亮度不同步**：锁屏全程保持遮罩透明；等屏幕真正点亮后再延迟 25ms 开始展开动画（最长等 110ms 兜底）。
+5. **亮屏闪一帧原生时钟**：原生时钟容器要同时设透明和不可见，停用模块时自动恢复。
+6. **熄屏先闪一下黑屏**：灭屏 1.5 秒内把关屏状态重定向为息屏状态，并跳过系统的黑屏渐变。
+7. **系统冻结壁纸进程**：拦截 MIUI 的冻结机制（Greezer），并主动解冻壁纸进程。
+8. **重启未解锁时黑屏**：壁纸服务要声明支持直接启动模式，配置存放在设备加密存储里。
+9. **弹簧晃动和边缘重影**：弃用弹簧动画，改用官方贝塞尔曲线；边缘采样用钳制模式不用镜像。
+10. **换图后三端不同步**：保存图片时自动写入当前壁纸文件并广播重载，息屏、锁屏、桌面实时同步。
+11. **换签名密钥后无法覆盖安装**：签名密钥必须保留原文件（切勿提交到 Git），丢了只能卸载重装。
+12. **调试命令小坑**：手机自带 grep 要用 `-E`；PowerShell 里给 `adb shell` 传含 `$(...)` 的命令要用单引号包住。
 
-## 六、构建、验证与回退
+## 构建与验证
+
+需要 JDK 21、Python 3、Android SDK（platform 34、Build Tools 36.1.0），并设置 `ANDROID_HOME` 环境变量指向 SDK 目录：
 
 ```powershell
-# PowerShell 7（需 JDK 21、Python 3、Android SDK platform 34 & build-tools 36.1.0）
-python build.py
-python build.py --check
+python build.py           # 构建主程序和预览版
+python build.py --check   # 构建 GPU 回归测试
 adb install -r build\K50Alive-Module.apk
-adb shell am instrument -w dev.ricodek.k50alive.preview/dev.ricodek.k50alive.Check
 ```
 
-- **构建校验**：`v3.3` GPU 离屏检查 `clockSync=1:1 OK`、`frames=36`、`maxRGB=1`、`reversals=60 OK`、`realSettle=OK`；15 次开关屏 + 8 次快速连按三进程 PID 全程未变、零崩溃。
-- **三级回退**：应用内点「恢复原生壁纸」切回任意普通壁纸（所有 Hook 自动 Fail-Open 零介入）→ LSPosed 取消勾选重启 → 旧版重编覆盖。
+v3.3 验证结果：GPU 离屏检查全部通过（时钟同步、帧数、颜色、方向反转、静止停转）；实机 15 次开关屏 + 8 次快速连按，三个相关进程全程未重启、零崩溃。
 
-## 许可声明
+## 回退
 
-Motion 曲线、公式与编译期 stub 参考 [OpenAlive](https://github.com/Maga-King/OpenAlive) 与 [HyperAlive](https://github.com/Askt-clot/HyperAlive)（MIT 声明见 `assets/licenses/`）。
+出问题时按顺序退：
+
+1. 应用内点「恢复原生壁纸」，切回任意普通壁纸，模块自动停止介入
+2. 在 LSPosed 里取消勾选，重启手机
+3. 重新编译旧版本覆盖安装
+
+## 许可
+
+动画曲线、公式与编译期 stub 参考 [OpenAlive](https://github.com/Maga-King/OpenAlive) 与 [HyperAlive](https://github.com/Askt-clot/HyperAlive)，MIT 许可声明见 `assets/licenses/`。
